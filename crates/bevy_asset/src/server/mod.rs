@@ -390,6 +390,7 @@ impl AssetServer {
         meta_transform: Option<MetaTransform>,
         guard: G,
         override_unapproved: bool,
+        override_loader_name: Option<&'static str>,
     ) -> UntypedHandle {
         let path = path.into().into_owned();
         if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
@@ -409,7 +410,7 @@ impl AssetServer {
         );
 
         if should_load {
-            self.spawn_load_task(handle.clone(), path, infos, guard);
+            self.spawn_load_task(handle.clone(), path, infos, guard, override_loader_name);
         }
 
         handle
@@ -421,6 +422,7 @@ impl AssetServer {
         path: AssetPath<'static>,
         mut infos: RwLockWriteGuard<AssetInfos>,
         guard: G,
+        override_loader_name: Option<&'static str>,
     ) {
         infos.stats.started_load_tasks += 1;
 
@@ -436,7 +438,7 @@ impl AssetServer {
         let server = self.clone();
         let task = IoTaskPool::get().spawn(async move {
             if let Err(err) = server
-                .load_internal(Some(owned_handle), path, false, None)
+                .load_internal(Some(owned_handle), path, false, None, override_loader_name)
                 .await
             {
                 error!("{}", err);
@@ -463,6 +465,7 @@ impl AssetServer {
         meta_transform: Option<MetaTransform>,
         guard: G,
         override_unapproved: bool,
+        override_loader_name: Option<&'static str>,
     ) -> Handle<LoadedUntypedAsset> {
         let path = path.into().into_owned();
         if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
@@ -504,7 +507,7 @@ impl AssetServer {
         let task = IoTaskPool::get().spawn(async move {
             let path_clone = path.clone();
             match server
-                .load_internal(None, path, false, None)
+                .load_internal(None, path, false, None, override_loader_name)
                 .await
                 .map(|h| {
                     h.expect("handle must be returned, since we didn't pass in an input handle")
@@ -553,13 +556,14 @@ impl AssetServer {
         path: AssetPath<'a>,
         force: bool,
         meta_transform: Option<MetaTransform>,
+        override_loader_name: Option<&'static str>,
     ) -> Result<Option<UntypedHandle>, AssetLoadError> {
         let input_handle_type_id = input_handle.as_ref().map(UntypedHandle::type_id);
 
         let path = path.into_owned();
         let path_clone = path.clone();
         let (mut meta, loader, mut reader) = self
-            .get_meta_loader_and_reader(&path_clone, input_handle_type_id)
+            .get_meta_loader_and_reader(&path_clone, input_handle_type_id, override_loader_name)
             .await
             .inspect_err(|e| {
                 // if there was an input handle, a "load" operation has already started, so we must produce a "failure" event, if
@@ -799,7 +803,10 @@ impl AssetServer {
                 let requests = server
                     .read_infos()
                     .get_path_handles(&path)
-                    .map(|handle| server.load_internal(Some(handle), path.clone(), true, None))
+                    .map(|handle| {
+                        // XXX TODO: Should use original loader override?
+                        server.load_internal(Some(handle), path.clone(), true, None, None)
+                    })
                     .collect::<Vec<_>>();
 
                 for result in requests {
@@ -821,7 +828,11 @@ impl AssetServer {
                 // map from asset index to loader).
                 if !reloaded && server.read_infos().should_reload(&path) {
                     server.write_infos().stats.started_load_tasks += 1;
-                    match server.load_internal(None, path.clone(), true, None).await {
+                    match server
+                        // XXX TODO: Should use original loader override?
+                        .load_internal(None, path.clone(), true, None, None)
+                        .await
+                    {
                         Ok(_) => reloaded = true,
                         Err(err) => error!("{}", err),
                     }
@@ -1390,6 +1401,7 @@ impl AssetServer {
         &'a self,
         asset_path: &'a AssetPath<'_>,
         asset_type_id: Option<TypeId>,
+        override_loader_name: Option<&'static str>,
     ) -> Result<
         (
             Box<dyn AssetMetaDyn>,
@@ -1457,11 +1469,15 @@ impl AssetServer {
                 }
                 Err(AssetReaderError::NotFound(_)) => {
                     // TODO: Handle error transformation
-                    let loader = { self.read_loaders().find(asset_type_id, asset_path) };
+                    let loader = {
+                        self.read_loaders()
+                            .find(asset_type_id, asset_path, override_loader_name)
+                    };
 
                     let error = || AssetLoadError::MissingAssetLoader {
                         asset_type_id,
                         asset_path: asset_path.to_string(),
+                        override_loader_name,
                     };
 
                     let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
@@ -1472,11 +1488,15 @@ impl AssetServer {
                 Err(err) => return Err(err.into()),
             }
         } else {
-            let loader = { self.read_loaders().find(asset_type_id, asset_path) };
+            let loader = {
+                self.read_loaders()
+                    .find(asset_type_id, asset_path, override_loader_name)
+            };
 
             let error = || AssetLoadError::MissingAssetLoader {
                 asset_type_id,
                 asset_path: asset_path.to_string(),
+                override_loader_name,
             };
 
             let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
@@ -1720,6 +1740,9 @@ pub struct LoadBuilder<'a> {
     meta_transform: Option<MetaTransform>,
     /// Whether unapproved paths are allowed to be loaded.
     override_unapproved: bool,
+    /// XXX TODO: Document.
+    /// XXX TODO: Should be Cow?
+    override_loader_name: Option<&'static str>,
     /// A "guard" that is held until the load has fully completed.
     guard: Option<Box<dyn Send + Sync + 'static>>,
 }
@@ -1732,6 +1755,7 @@ impl<'a> LoadBuilder<'a> {
             asset_server,
             meta_transform: None,
             override_unapproved: false,
+            override_loader_name: None,
             guard: None,
         }
     }
@@ -1766,6 +1790,20 @@ impl<'a> LoadBuilder<'a> {
     #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
     pub fn override_unapproved(mut self) -> Self {
         self.override_unapproved = true;
+        self
+    }
+
+    /// XXX TODO
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn override_loader<T: AssetLoader>(mut self) -> Self {
+        self.override_loader_name = Some(type_name::<T>());
+        self
+    }
+
+    /// XXX TODO
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn override_loader_name(mut self, loader_name: &'static str) -> Self {
+        self.override_loader_name = Some(loader_name);
         self
     }
 
@@ -1846,6 +1884,7 @@ impl<'a> LoadBuilder<'a> {
             self.meta_transform,
             self.guard,
             self.override_unapproved,
+            self.override_loader_name,
         )
     }
 
@@ -1872,7 +1911,13 @@ impl<'a> LoadBuilder<'a> {
         self.asset_server.write_infos().stats.started_load_tasks += 1;
 
         self.asset_server
-            .load_internal(None, path, false, self.meta_transform)
+            .load_internal(
+                None,
+                path,
+                false,
+                self.meta_transform,
+                self.override_loader_name,
+            )
             .await
             .map(|h| h.expect("handle must be returned, since we didn't pass in an input handle"))
     }
@@ -1892,6 +1937,7 @@ impl<'a> LoadBuilder<'a> {
             self.meta_transform,
             self.guard,
             self.override_unapproved,
+            self.override_loader_name,
         )
     }
 }
@@ -2252,10 +2298,11 @@ pub enum AssetLoadError {
     UnapprovedPath(AssetPath<'static>),
     #[error(transparent)]
     RequestedHandleTypeMismatch(#[from] Box<RequestedHandleTypeMismatchError>),
-    #[error("Could not find an asset loader matching: Asset Type: {asset_type_id:?}; Path: {asset_path:?};")]
+    #[error("Could not find an asset loader matching: Asset Type: {asset_type_id:?}; Path: {asset_path:?}; Override Loader Name: {override_loader_name:?}")]
     MissingAssetLoader {
         asset_type_id: Option<TypeId>,
         asset_path: String,
+        override_loader_name: Option<&'static str>,
     },
     #[error(transparent)]
     MissingAssetLoaderForExtension(#[from] MissingAssetLoaderForExtensionError),

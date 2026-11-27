@@ -36,6 +36,9 @@ pub struct NestedLoadBuilder<'ctx, 'builder> {
     meta_transform: Option<MetaTransform>,
     /// Whether unapproved paths are allowed to be loaded.
     override_unapproved: bool,
+    /// XXX TODO: Document.
+    /// XXX TODO: Should be Cow?
+    override_loader_name: Option<&'static str>,
 }
 
 impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
@@ -44,6 +47,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
             load_context,
             meta_transform: None,
             override_unapproved: false,
+            override_loader_name: None,
         }
     }
 }
@@ -85,6 +89,8 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
         self
     }
 
+    // XXX TODO: Add setters for `override_loader_name`.
+
     /// Loads the provided path as the given type and returns the handle.
     ///
     /// This is a "deferred" load, meaning the caller will not have access to the loaded data; to
@@ -124,6 +130,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
                     self.meta_transform,
                     (),
                     self.override_unapproved,
+                    self.override_loader_name,
                 )
         } else {
             self.load_context
@@ -243,6 +250,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
                 self.meta_transform,
                 (),
                 self.override_unapproved,
+                self.override_loader_name,
             )
         } else {
             self.load_context
@@ -307,7 +315,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
             let (meta, loader, reader) = self
                 .load_context
                 .asset_server
-                .get_meta_loader_and_reader(path, type_id)
+                .get_meta_loader_and_reader(path, type_id, self.override_loader_name)
                 .await
                 .map_err(|error| LoadDirectError::LoadError {
                     dependency: path.clone(),

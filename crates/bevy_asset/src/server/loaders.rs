@@ -152,12 +152,20 @@ impl AssetLoaders {
     }
 
     /// Find an [`AssetLoader`] based on provided search criteria
+    // XXX TODO: Arguably override_loader_name should come first as it takes
+    // priority over everything else?
     pub(crate) fn find(
         &self,
         asset_type_id: Option<TypeId>,
         asset_path: &AssetPath<'_>,
+        // XXX TODO: Should be Cow?
+        override_loader_name: Option<&'static str>,
     ) -> Option<MaybeAssetLoader> {
-        // The presence of a label will affect loader choice
+        if let Some(override_loader_name) = override_loader_name {
+            return self.get_by_name(override_loader_name);
+        }
+
+        // The presence of a label will affect loader choicegit
         let label = asset_path.label();
 
         // Try by asset type
@@ -585,6 +593,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset.a")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -604,6 +613,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<B>()),
                     &AssetPath::from_path(Path::new("asset.b")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -623,6 +633,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<C>()),
                     &AssetPath::from_path(Path::new("asset.c")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -644,6 +655,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<C>()),
                     &AssetPath::from_path(Path::new("asset.a")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -663,6 +675,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<C>()),
                     &AssetPath::from_path(Path::new("asset.b")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -684,6 +697,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset.x")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -703,6 +717,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -716,6 +731,8 @@ mod tests {
         assert!(rx_c1_a.try_recv().is_err());
         assert!(rx_c1_b.try_recv().is_err());
         assert!(rx_c1_c.try_recv().is_err());
+
+        // XXX TODO
     }
 
     /// Ensure that if there is a complete ambiguity in [`AssetLoader`] to use, prefer most recently registered by asset type.
@@ -740,6 +757,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset.a")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -757,6 +775,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset.x")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -774,6 +793,7 @@ mod tests {
                 .find(
                     Some(TypeId::of::<A>()),
                     &AssetPath::from_path(Path::new("asset")),
+                    None,
                 )
                 .unwrap()
                 .get(),
@@ -785,5 +805,93 @@ mod tests {
         assert!(rx_a1_a.try_recv().is_err());
         assert!(rx_a2_a.try_recv().is_err());
         assert!(rx_a3_a.try_recv().is_ok());
+    }
+
+    /// Ensure that if multiple loaders have different types but no extensions, they can be found
+    #[test]
+    fn override_name() {
+        let mut loaders = AssetLoaders::default();
+
+        let (loader_a1, rx_a1) = Loader::<A, 1, 1>::new();
+        let (loader_b1, rx_b1) = Loader::<B, 1, 2>::new();
+        let (loader_c1, rx_c1) = Loader::<C, 1, 3>::new();
+
+        let loader_c1_name = core::any::type_name::<Loader<C, 1, 3>>();
+
+        loaders.push(loader_a1);
+        loaders.push(loader_b1);
+        loaders.push(loader_c1);
+
+        assert!(rx_a1.try_recv().is_ok());
+        assert!(rx_b1.try_recv().is_ok());
+        assert!(rx_c1.try_recv().is_ok());
+
+        let loader = block_on(
+            loaders
+                .find(None, &AssetPath::from_path(Path::new("asset.a")), None)
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+
+        loader.extensions();
+
+        assert!(rx_a1.try_recv().is_ok());
+        assert!(rx_b1.try_recv().is_err());
+        assert!(rx_c1.try_recv().is_err());
+
+        let loader = block_on(
+            loaders
+                .find(
+                    None,
+                    &AssetPath::from_path(Path::new("asset.a")),
+                    Some(loader_c1_name),
+                )
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+
+        loader.extensions();
+
+        assert!(rx_a1.try_recv().is_err());
+        assert!(rx_b1.try_recv().is_err());
+        assert!(rx_c1.try_recv().is_ok());
+
+        let loader = block_on(
+            loaders
+                .find(
+                    Some(TypeId::of::<B>()),
+                    &AssetPath::from_path(Path::new("asset.a")),
+                    None,
+                )
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+
+        loader.extensions();
+
+        assert!(rx_a1.try_recv().is_err());
+        assert!(rx_b1.try_recv().is_ok());
+        assert!(rx_c1.try_recv().is_err());
+
+        let loader = block_on(
+            loaders
+                .find(
+                    Some(TypeId::of::<B>()),
+                    &AssetPath::from_path(Path::new("asset.a")),
+                    Some(loader_c1_name),
+                )
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+
+        loader.extensions();
+
+        assert!(rx_a1.try_recv().is_err());
+        assert!(rx_b1.try_recv().is_err());
+        assert!(rx_c1.try_recv().is_ok());
     }
 }
