@@ -16,3 +16,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-shear]
+# Files used directly by compile fail tests.
+ignored-paths = ["tests/example_tests/*.rs"]

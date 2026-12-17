@@ -162,3 +162,7 @@ rustdoc-args = [
   "--generate-macro-expansion",
 ]
 all-features = true
+
+[package.metadata.cargo-shear]
+# Files used directly by compile fail tests.
+ignored-paths = ["compile_fail/*"]

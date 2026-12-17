@@ -170,3 +170,7 @@ rustdoc-args = [
 ]
 all-features = true
 features = ["bevy_reflect/auto_register_static"]
+
+[package.metadata.cargo-shear]
+# Files used directly by compile fail tests.
+ignored-paths = ["compile_fail/*"]
