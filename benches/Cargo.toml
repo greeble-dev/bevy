@@ -13,9 +13,9 @@ autobenches = false
 criterion = { version = "0.8.0", default-features = false, features = [
   "cargo_bench_support",
 ] }
-seq-macro = "0.3.6"
 
-# Bevy crates
+# Bevy crates. These are regular dependencies because dev-dependencies can't be optional. We want
+# optional dependencies so that compile times can be reduced when iterating on particular benchmarks.
 bevy_app = { path = "../crates/bevy_app", optional = true }
 bevy_curve = { path = "../crates/bevy_curve", optional = true }
 bevy_ecs = { path = "../crates/bevy_ecs", optional = true, features = [
@@ -47,7 +47,8 @@ bevy_platform = { path = "../crates/bevy_platform", optional = true, default-fea
   "bytemuck",
 ] }
 
-# Other crates
+[dev-dependencies]
+seq-macro = "0.3.6"
 glam = { version = "0.34.2", default-features = false, features = [
   "std",
   "all-types",
@@ -258,3 +259,28 @@ name = "text"
 path = "benches/bevy_text/main.rs"
 harness = false
 required-features = ["bench_text"]
+
+[package.metadata.cargo-shear]
+# Ignore packages that are regular dependencies but shear thinks could be 
+# dev-dependencies. See comment on bevy_app dependency above.
+ignored = [
+  "bevy_app",
+  "bevy_curve",
+  "bevy_ecs",
+  "bevy_extract",
+  "bevy_math",
+  "bevy_shape",
+  "bevy_picking",
+  "bevy_reflect",
+  "bevy_camera",
+  "bevy_mesh",
+  "bevy_asset",
+  "bevy_render",
+  "bevy_scene",
+  "bevy_tasks",
+  "bevy_text",
+  "bevy_transform",
+  "bevy_ui",
+  "bevy_ui_widgets",
+  "bevy_platform",
+]
