@@ -497,11 +497,18 @@ pub struct ApplyContext<'a> {
     asset_server: &'a AssetServer,
     dependency_loading: DependencyLoading,
     env: Environment<'a>,
-    action_dependees: Vec<LoaderDependency>,
 
     // XXX TODO: Avoid this broad back reference. Currently used by `finish`
     // to find the saver via `DevelopmentActionSource::saver`.
     action_source: Option<&'a DevelopmentActionSource>,
+
+    // XXX TODO: Review decision to make this `Option` so that values can be
+    // taken and not just referenced. We probably want to support taking values
+    // for efficiency (avoids a clone when the asset wants ownership) or limitations
+    // (the value can't be cloned and mutated, e.g. `World`). Is there ever
+    // a case where taking a value is bad? Maybe if we end up with some kinda of
+    // shared value cache to avoid repeated loads of the same asset.
+    value_dependees: HashMap<RootAssetRef, Option<ErasedLoadedAsset>>,
 }
 
 impl<'a> ApplyContext<'a> {
@@ -511,14 +518,21 @@ impl<'a> ApplyContext<'a> {
         dependency_loading: DependencyLoading,
         env: Environment<'a>,
         action_source: Option<&'a DevelopmentActionSource>,
+        value_dependees: HashMap<RootAssetRef, ErasedLoadedAsset>,
     ) -> Self {
         Self {
             path,
             asset_server,
-            action_dependees: Default::default(),
             dependency_loading,
             env,
             action_source,
+            // XXX TODO: Review and see if we can do better. Consider simply
+            // taking HashMap<_, Option<_>>> up-front - less precise but more
+            // efficient.
+            value_dependees: value_dependees
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .collect(),
         }
     }
 
@@ -539,51 +553,50 @@ impl ApplyContext<'_> {
         self.dependency_loading
     }
 
-    pub async fn erased_load_value(
+    // XXX TODO: Is it safe to expose the full `ErasedLoadedAsset`?
+    pub fn erased_value_dependency(
         &mut self,
+        // XXX TODO: Could get fancier with lifetimes to avoid clones?
         path: impl Into<AssetRef<'static>>,
     ) -> Result<ErasedLoadedAsset, BevyError> {
+        // XXX TODO: Track which values are accessed. If any are not accessed
+        // then the action might have a false dependency.
         let path = path.into();
-
         // XXX TODO: Avoid clone?
-        let asset = self
-            .asset_server
-            .basset_action_source()
-            .apply(
-                &RootAssetRef::without_label(path.clone()),
-                self.asset_server,
-                DependencyLoading::No,
-            )
-            .await?;
+        // XXX TODO: Reduce duplication. Selecting labeled asset is surely done
+        // elsewhere too.
+        let Some(root) = self
+            .value_dependees
+            .get_mut(&RootAssetRef::without_label(path.clone()))
+            .ok_or_else(|| BevyError::from(format!("Couldn't find dependency \"{path:?}\".")))?
+            .take()
+        else {
+            return Err(format!("Dependency \"{path:?}\" was already taken.").into());
+        };
 
-        self.action_dependees
-            .push(LoaderDependency::Action(RootAssetRef::without_label(
-                path.clone(),
-            )));
-
-        if let Some(label) = path.label_cow() {
-            asset
-                .take_labeled(label)
+        if let Some(label) = path.label() {
+            root.take_labeled(label)
                 .map_err(|_| format!("Couldn't find labeled asset \"{path:?}\".").into())
         } else {
-            Ok(asset)
+            Ok(root)
         }
     }
 
-    pub async fn load_value<T: Asset>(
+    pub fn value_dependency<T: Asset>(
         &mut self,
         path: impl Into<AssetRef<'static>>,
     ) -> Result<T, BevyError> {
         let path = path.into();
 
-        // XXX TODO: Avoid clone? Is only needed for the error case.
-        match self.erased_load_value(path.clone()).await?.downcast::<T>() {
-            Ok(result) => Ok(result.take()),
+        let value = self.erased_value_dependency(path.clone())?;
+
+        match value.downcast::<T>() {
+            Ok(value) => Ok(value.take()),
             // XXX TODO: Don't panic.
-            Err(original) => panic!(
+            Err(value) => panic!(
                 "Should have made type {}, actually made type {}. Path: {path:?}",
                 type_name::<T>(),
-                original.asset_type_name(),
+                value.asset_type_name(),
             ),
         }
     }
@@ -595,13 +608,6 @@ impl ApplyContext<'_> {
                 .asset_server
                 .get_or_create_path_handle(path.into(), None),
         }
-    }
-
-    // XXX TODO: Annoying that we're polluting the main asset server with handles
-    // that might only be temporarily needed inside actions? Think this through again.
-    pub fn make_handle<T: Asset, A: BassetAction>(&self, action: A) -> Handle<T> {
-        self.asset_server
-            .get_or_create_path_handle(AssetRef::new(action), None)
     }
 
     pub async fn finish<A: Asset>(self, asset: A) -> BassetActionOutput {
@@ -629,7 +635,6 @@ impl ApplyContext<'_> {
 
             BassetActionOutput {
                 asset: ValueOrSaved::Saved(saved),
-                action_value_dependees: self.action_dependees,
             }
         } else {
             // XXX TODO: Decide if we allow assets without a saver and how they
@@ -683,7 +688,7 @@ impl ApplyContext<'_> {
 
         let saved = save_standalone_asset(
             &asset,
-            self.path,
+            self.path.clone(), // XXX TODO: Avoid clone?
             &ErasedUniAssetSaver(saver),
             saver_settings,
             self.asset_server,
@@ -692,8 +697,20 @@ impl ApplyContext<'_> {
 
         Ok(BassetActionOutput {
             asset: ValueOrSaved::Saved(saved),
-            action_value_dependees: self.action_dependees,
         })
+    }
+}
+
+impl Drop for ApplyContext<'_> {
+    fn drop(&mut self) {
+        // XXX TODO: Decide how to warn about unused dependencies. We definitely want
+        // the option to warn in some way, but how does the user ask for and
+        // receive the warning?
+        for (k, v) in self.value_dependees.iter() {
+            if v.is_some() {
+                tracing::warn!("{:?}: Unused dependency {k:?}", &self.path);
+            }
+        }
     }
 }
 
@@ -736,17 +753,83 @@ fn load_dependencies(
     });
 }
 
-/// XXX TODO: Document.
-pub enum ActionDependencies {
-    // XXX TODO: Performance review. Could return references but that might
-    // be too restrictive.
-    Known(Vec<LoaderDependency>),
-    Unknown,
+pub struct DependenciesResolveContext<'a>(pub &'a AssetServer);
+
+pub trait LazyActionDependencies: Send + Sync {
+    // XXX TODO: Review error type.
+    fn resolve<'a>(
+        // XXX TODO: Should this be `&'a self` or `Box<Self>`? Box is conceptually
+        // more correct but forces an allocation.
+        self: Box<Self>,
+        context: &'a DependenciesResolveContext<'a>,
+    ) -> BoxedFuture<'a, Result<ActionDependencies, BevyError>>;
 }
 
+pub enum LatentActionDependencies {
+    // XXX TODO: Review `Eager` and `Lazy` names. Don't feel like they really
+    // communicate the role of each type.
+    Eager(ActionDependencies),
+    Lazy(Box<dyn LazyActionDependencies>),
+}
+
+impl LatentActionDependencies {
+    // XXX TODO: `pub` or `pub(crate)`?
+    pub(crate) async fn resolve<'a>(
+        self,
+        context: &'a DependenciesResolveContext<'a>,
+    ) -> Result<ActionDependencies, BevyError> {
+        match self {
+            Self::Eager(eager) => Ok(eager.clone()), // XXX TODO: Avoid clone?
+            Self::Lazy(lazy) => lazy.resolve(context).await,
+        }
+    }
+
+    pub fn none() -> Self {
+        ActionDependencies::none().into()
+    }
+}
+
+impl From<ActionDependencies> for LatentActionDependencies {
+    fn from(value: ActionDependencies) -> Self {
+        Self::Eager(value)
+    }
+}
+
+impl<T: Into<LoaderDependency>> FromIterator<T> for LatentActionDependencies {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        ActionDependencies::from_iter(iter).into()
+    }
+}
+
+// XXX TODO: Review. Added as a convenience - it means actions returning
+// dependencies don't have to explicitly clone a reference. But could be a
+// performance footgun if used when the by-value version is more appropriate.
+impl From<&AssetRef<'static>> for LatentActionDependencies {
+    fn from(value: &AssetRef<'static>) -> Self {
+        ActionDependencies::from(value).into()
+    }
+}
+
+/// XXX TODO: Document.
+// XXX TODO: Review structure.
+#[derive(Clone)]
+pub struct ActionDependencies(
+    // XXX TODO: Performance review. Could return references but that might
+    // be too restrictive.
+    Vec<LoaderDependency>,
+);
+
+impl ActionDependencies {
+    pub fn none() -> Self {
+        Self(Vec::default())
+    }
+}
+
+// XXX TODO: Review. Added as a convenience for actions that have a single
+// dependency.
 impl From<AssetRef<'static>> for ActionDependencies {
     fn from(value: AssetRef<'static>) -> Self {
-        Self::Known(vec![LoaderDependency::Action(RootAssetRef::without_label(
+        Self(vec![LoaderDependency::Action(RootAssetRef::without_label(
             value,
         ))])
     }
@@ -761,38 +844,49 @@ impl From<&AssetRef<'static>> for ActionDependencies {
     }
 }
 
-impl<I: Into<LoaderDependency>> FromIterator<I> for ActionDependencies {
-    fn from_iter<T: IntoIterator<Item = I>>(iter: T) -> Self {
-        Self::Known(iter.into_iter().map(Into::into).collect())
+impl<T: Into<LoaderDependency>> FromIterator<T> for ActionDependencies {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self(iter.into_iter().map(Into::into).collect())
     }
 }
 
 // XXX TODO: Review `Debug` bound.
 #[reflect_trait]
 pub trait BassetAction: Any + Send + Sync + 'static + Reflect + Debug {
-    // XXX TODO: Proper error type?
-    // XXX TODO: Review where else we should be using this. Currently just used
-    // to replace the various places that were checking for empty paths.
+    /// XXX TODO: Proper error type?
+    ///
+    /// XXX TODO: Review where else we should be using this.
     fn validate(&self) -> Result<(), String> {
         Ok(())
     }
 
-    /// XXX TODO: Maybe this should be an array of strings for convenience? Consider
-    /// if something wants to include another crate's version as a dependency.
-    /// Also consider what happens if something wants to calculate the string
-    /// at runtime.
+    /// XXX TODO: Should this be a string or just bytes? String might be nice
+    /// for debugging if the string has human readable parts.
+    ///
+    /// XXX TODO: Maybe this should be an array of strings for convenience?
+    /// Consider if something wants to include another crate's version as a
+    /// dependency.
+    ///
+    /// XXX TODO: `str` or `String`? What happens if something wants to
+    /// calculate the string at runtime.
+    ///
+    /// XXX TODO: Would some kind of semantic versioning be useful? Consider
+    /// something like a quality improvement that's backwards compatible and
+    /// isn't important enough to invalidate previously published assets.
     fn version(&self) -> &str;
 
     /// XXX TODO: Should this go here or on `BassetActionFunction`? Having it
     /// here is convenient since we don't have to look up the function first.
     /// But that also means the function's value can't influence the schema
-    /// (e.g. exposing some external setting or using the type registry).
+    /// (e.g. exposing some external setting or using the type registry). Also
+    /// means we're compiling it into builds without processing.
     fn env<'a>(&'a self) -> EnvironmentSchema<'a> {
         EnvironmentSchema(&[])
     }
 
-    // XXX TODO: Should this be on `BassetAction` or `BassetActionFunction`?
-    fn dependencies(&self) -> ActionDependencies;
+    // XXX TODO: Should this go here or on `BassetActionFunction`? See also
+    // comment on `Self::env`.
+    fn dependencies(&self) -> LatentActionDependencies;
 }
 
 /// Convenience macro for implementing `BassetAction::version`.
@@ -880,7 +974,8 @@ impl ErasedBassetAction {
         self.0.env()
     }
 
-    fn dependencies(&self) -> ActionDependencies {
+    // XXX TODO: Decide name - "dependees/dependencies".
+    fn dependencies(&self) -> LatentActionDependencies {
         self.0.dependencies()
     }
 
@@ -918,33 +1013,9 @@ pub enum ValueOrSaved {
     Saved(StandaloneAssetData),
 }
 
+// XXX TODO: This struct no longer needed? Just becomes ValueOrSaved enum?
 pub struct BassetActionOutput {
     pub asset: ValueOrSaved,
-    pub action_value_dependees: Vec<LoaderDependency>,
-}
-
-impl BassetActionOutput {
-    // XXX TODO: Consider returning an iterator instead of a `Vec`.
-    fn value_dependees(&self) -> Vec<LoaderDependency> {
-        self.loader_value_dependees()
-            .into_iter()
-            .chain(self.action_value_dependees())
-            .collect()
-    }
-
-    // XXX TODO: Consider returning an iterator instead of a `Vec`.
-    fn loader_value_dependees(&self) -> Vec<LoaderDependency> {
-        match &self.asset {
-            // XXX TODO: Reduce duplication.
-            ValueOrSaved::Value(value) => value.loader_dependencies.keys().cloned().collect(),
-            ValueOrSaved::Saved(saved) => saved.header.value_dependees.clone(),
-        }
-    }
-
-    // XXX TODO: Consider returning an iterator instead of a `Vec`.
-    fn action_value_dependees(&self) -> Vec<LoaderDependency> {
-        self.action_value_dependees.clone()
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1447,23 +1518,13 @@ impl DevelopmentActionSource {
 
             let env = &self.settings.env;
 
-            // XXX TODO: Duplicated inside `DependencyGraph::action_key` call below.
-            let filtered_env = env
-                .filter(action.action())
-                .map_err(|err| AssetLoadError::TodoError(Arc::new(format!("{err:?}").into())))?;
-
             let Some((action_key, action_value_dependees)) = self
                 .dependency_graph
-                .action_key(
-                    action,
-                    env,
-                    asset_server,
-                    &self.settings.action_type_path_to_action_function,
-                )
+                .action_key(action, env, &DependenciesResolveContext(asset_server))
                 .await
             else {
                 return Err(AssetLoadError::TodoError(
-                    BevyError::from("Couldn't get action key").into(),
+                    BevyError::from("XXX TODO: Failed to get action key").into(),
                 ));
             };
 
@@ -1476,9 +1537,51 @@ impl DevelopmentActionSource {
 
                 return Ok(BassetActionOutput {
                     asset: ValueOrSaved::Saved(standalone_asset),
-                    action_value_dependees,
                 });
             }
+
+            let mut resolved_action_value_dependees =
+                HashMap::<RootAssetRef, ErasedLoadedAsset>::new();
+            {
+                for unresolved_action_value_dependee in &action_value_dependees {
+                    if let LoaderDependency::Action(unresolved_action_value_dependee) =
+                        unresolved_action_value_dependee
+                    {
+                        // XXX TODO: Recursion of `internal_apply` should be replaced by stack.
+                        let resolved_action_value_dependee = match self
+                            .internal_apply(
+                                unresolved_action_value_dependee,
+                                asset_server,
+                                dependency_loading,
+                            )
+                            .await?
+                            .asset
+                        {
+                            ValueOrSaved::Value(value) => value,
+                            ValueOrSaved::Saved(saved) => {
+                                load_standalone_asset(
+                                    &saved,
+                                    asset_server,
+                                    unresolved_action_value_dependee,
+                                    dependency_loading,
+                                )
+                                .await?
+                            }
+                        };
+                        // XXX TODO: More meaningful error?
+                        // XXX TODO: Review clones.
+                        resolved_action_value_dependees.insert(
+                            unresolved_action_value_dependee.clone(),
+                            resolved_action_value_dependee,
+                        );
+                    }
+                }
+            }
+
+            // XXX TODO: Duplicated inside `DependencyGraph::action_key` call below.
+            let filtered_env = env
+                .filter(action.action())
+                .map_err(|err| AssetLoadError::TodoError(Arc::new(format!("{err:?}").into())))?;
 
             let apply_context = ApplyContext::new(
                 action.clone(),
@@ -1486,17 +1589,10 @@ impl DevelopmentActionSource {
                 dependency_loading,
                 filtered_env,
                 Some(self),
+                resolved_action_value_dependees,
             );
 
             let output = action_function.apply(apply_context, action).await?;
-
-            // XXX TODO: Expose verification setting.
-            let verify = true;
-
-            if verify {
-                // XXX TODO: More info.
-                assert_eq!(&action_value_dependees, &output.value_dependees());
-            }
 
             if action_function.cacheable()
                 && let ValueOrSaved::Saved(asset) = &output.asset
@@ -1594,12 +1690,7 @@ impl ActionSource for DevelopmentActionSource {
 
                         match output.asset {
                             ValueOrSaved::Saved(asset) => {
-                                // This action is publishable. Get the output and
-                                // recurse its dependencies.
-                                //
-                                // Note that we ignore `asset.action_dependees` because those
-                                // dependees are only needed when applying the action - we're
-                                // publishing just the output of the action.
+                                // The output of this action can be published directly.
 
                                 for dependency in asset.header.handle_dependees.iter() {
                                     input_stack.push(PublishDependency::Load(dependency.clone()));
@@ -1629,9 +1720,12 @@ impl ActionSource for DevelopmentActionSource {
                                 );
                             }
                             ValueOrSaved::Value(asset) => {
-                                // XXX TODO: Check that `Uncached` = "not publishable" is correct.
-                                // Might be cases where an asset should have been publishable but
-                                // returned `Uncached` for other reasons.
+                                // The output of this action can't be published, so publish the inputs
+                                // instead.
+                                //
+                                // XXX TODO: Review. This choice is a bit too implicit. We should
+                                // be explicitly opting in via the action itself or by asking the
+                                // user.
 
                                 let mut handle_dependees = Vec::new();
 
@@ -1659,9 +1753,20 @@ impl ActionSource for DevelopmentActionSource {
                                     input_stack.push(dependency.clone().into());
                                 }
 
-                                for dependency in output.action_value_dependees {
-                                    input_stack.push(dependency.clone().into());
-                                }
+                                let dependencies_resolve_context =
+                                    DependenciesResolveContext(asset_server);
+
+                                input_stack.extend(
+                                    action
+                                        .action()
+                                        .dependencies()
+                                        .resolve(&dependencies_resolve_context)
+                                        .await
+                                        .expect("XXX TODO")
+                                        .0
+                                        .into_iter()
+                                        .map(Into::into),
+                                );
                             }
                         }
                     }
@@ -1885,6 +1990,7 @@ pub trait ActionSource: Send + Sync + 'static {
 }
 
 pub trait ActionSourceBuilder: Send + Sync + 'static {
+    // XXX TODO: Should this return `Arc` or `Box`?
     fn build(&self, sources: Arc<AssetSources>, registry: TypeRegistryArc)
         -> Arc<dyn ActionSource>;
 }
@@ -1904,14 +2010,21 @@ async fn try_load_path_action(
             .filter(action.action())
             .map_err(|err| AssetLoadError::TodoError(Arc::new(format!("{err:?}").into())))?;
 
+        // XXX TODO: Support value dependencies. See also parameter to `BassetActionFunction::apply` below.
+        match load_path_action.dependencies() {
+            LatentActionDependencies::Eager(dependencies) => assert!(dependencies.0.is_empty()),
+            LatentActionDependencies::Lazy(_) => todo!(),
+        };
+
         match BassetActionFunction::apply(
             &LoadPathFunction,
             ApplyContext::new(
-                action.clone(),
+                RootAssetRef::new(load_path_action.clone()),
                 asset_server,
                 dependency_loading,
                 action_env,
                 None,
+                HashMap::default(), // XXX TODO: Support value dependencies. See also assert above.
             ),
             load_path_action,
         )
@@ -2164,8 +2277,16 @@ pub mod action {
         // XXX TODO: Should this version incorporate `AssetLoader` versions?
         basset_action_version!(crate);
 
-        fn dependencies(&self) -> ActionDependencies {
-            ActionDependencies::Unknown
+        fn dependencies(&self) -> LatentActionDependencies {
+            // let loader = context
+            //     .0
+            //     .read_loaders()
+            //     .find(None, &self.0.path.clone().into())
+            //     .ok_or_else(|| "XXX TODO".into())?; // XXX TODO: Try to avoid clone.
+
+            tracing::error!("XXX TODO: LoadPath::dependencies not implemented");
+
+            LatentActionDependencies::none()
         }
     }
 
@@ -2187,6 +2308,9 @@ pub mod action {
         // Returns the path if the action can be represented by that path alone.
         //
         // XXX TODO: Expand on this a bit. Add round-trip test.
+        //
+        // XXX TODO: Could be just `as_path` or `to_path`? Arguably more correct
+        // but doesn't make fallibility clear.
         pub fn minimal(&self) -> Option<RootAssetPath<'static>> {
             if self.loader_settings.is_none() {
                 // XXX TODO: Review. Not sure if this level of paranoia is worth
@@ -2213,61 +2337,61 @@ pub mod action {
             action: &Self::Action,
         ) -> Result<BassetActionOutput, Self::Error> {
             let asset_server = context.asset_server();
-
-            let full_path = AssetPath::from(action.path.clone());
-
-            let (meta, loader, mut reader) = asset_server
-                .get_meta_loader_and_reader(&full_path, None)
-                .await?;
-
-            let settings_box;
-            let settings = if let Some(override_settings) = &action.loader_settings {
-                settings_box = loader
-                    .deserialize_settings(override_settings.as_bytes())
-                    .map_err(|err| AssetLoadError::DeserializeMeta {
-                        path: action.path.clone().into(),
-                        error: err.into(),
-                    })?;
-
-                &*settings_box
-            } else {
-                // XXX TODO: If we didn't override the settings then we're now dependent
-                // on the meta's settings. These aren't currently expressed in the dependency
-                // key or dependency graph. Decide if we make this happen or drop support
-                // for metas.
-                meta.loader_settings()
-                    .expect("XXX TODO: Sensible error message. We only support AssetAction::Load.")
-            };
-
-            // XXX TODO: Avoid clone?
-            // XXX TODO: Review for correctness. The dependency graph will
-            // get the file's hash
-            let file_dependency = LoaderDependency::File(action.path.clone());
-
-            let asset = internal_load_with_settings_loader_and_reader(
-                asset_server,
-                // XXX TODO: Review. Makes an ugly assumption that we're reconstructing
-                // the same value as `ApplyContext::path`. But I also don't want to
-                // expose `ApplyContext::path` to all actions. Maybe this code should
-                // move into `ApplyContext`? It's already doing similar loader related
-                // stuff in `finish_saved`.
-                RootAssetRef::new((*action).clone()),
-                settings,
-                &*loader,
-                &mut reader,
-                context.dependency_loading(),
-            )
-            .await?;
+            let dependency_loading = context.dependency_loading();
+            let asset = internal_apply_load_path(action, asset_server, dependency_loading).await?;
 
             Ok(BassetActionOutput {
                 asset: ValueOrSaved::Value(asset),
-                action_value_dependees: vec![file_dependency],
             })
         }
 
         fn cacheable(&self) -> bool {
             false
         }
+    }
+
+    async fn internal_apply_load_path(
+        action: &LoadPath,
+        asset_server: &AssetServer,
+        dependency_loading: DependencyLoading,
+    ) -> Result<ErasedLoadedAsset, <LoadPathFunction as BassetActionFunction>::Error> {
+        let full_path = AssetPath::from(action.path.clone());
+        let (meta, loader, mut reader) = asset_server
+            .get_meta_loader_and_reader(&full_path, None)
+            .await?;
+        let settings_box;
+        let settings = if let Some(override_settings) = &action.loader_settings {
+            settings_box = loader
+                .deserialize_settings(override_settings.as_bytes())
+                .map_err(|err| AssetLoadError::DeserializeMeta {
+                    path: action.path.clone().into(),
+                    error: err.into(),
+                })?;
+
+            &*settings_box
+        } else {
+            // XXX TODO: If we didn't override the settings then we're now dependent
+            // on the meta's settings. These aren't currently expressed in the dependency
+            // key or dependency graph. Decide if we make this happen or drop support
+            // for metas.
+            meta.loader_settings()
+                .expect("XXX TODO: Sensible error message. We only support AssetAction::Load.")
+        };
+        let asset = internal_load_with_settings_loader_and_reader(
+            asset_server,
+            // XXX TODO: Review. Makes an ugly assumption that we're reconstructing
+            // the same value as `ApplyContext::path`. But I also don't want to
+            // expose `ApplyContext::path` to all actions. Maybe this code should
+            // move into `ApplyContext`? It's already doing similar loader related
+            // stuff in `finish_saved`.
+            RootAssetRef::new((*action).clone()),
+            settings,
+            &*loader,
+            &mut reader,
+            dependency_loading,
+        )
+        .await?;
+        Ok(asset)
     }
 }
 

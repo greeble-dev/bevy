@@ -372,12 +372,12 @@ impl<A: Asset> LoadedAsset<A> {
 //     }
 // }
 
-/// Describes how an asset loader depended on actions and files.
+/// Describes how an asset loader depends on actions and files.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Reflect)]
 pub enum LoaderDependency {
-    /// The loader applied this action.
+    /// The loader applies this action.
     Action(RootAssetRef),
-    /// The loader read the bytes of the file at this path (usually through
+    /// The loader reads the bytes of the file at this path (usually through
     /// `LoaderContext::read_asset_bytes`).
     File(RootAssetPath<'static>),
 }

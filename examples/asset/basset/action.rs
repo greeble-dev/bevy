@@ -38,8 +38,8 @@ pub struct JoinStrings {
 impl BassetAction for JoinStrings {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from_iter(self.strings.clone())
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from_iter(self.strings.clone())
     }
 }
 
@@ -58,7 +58,12 @@ impl BassetActionFunction for JoinStringsFunction {
         let mut strings = Vec::new();
 
         for path in &action.strings {
-            strings.push(context.load_value::<StringAsset>(path).await?.0);
+            strings.push(
+                context
+                    .value_dependency::<StringAsset>(path)
+                    .expect("XXX TODO")
+                    .0,
+            );
         }
 
         let joined = strings
@@ -79,8 +84,8 @@ pub struct UppercaseString {
 impl BassetAction for UppercaseString {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.string)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.string)
     }
 }
 
@@ -98,8 +103,7 @@ impl BassetActionFunction for UppercaseStringFunction {
     ) -> Result<BassetActionOutput, Self::Error> {
         let string = StringAsset(
             context
-                .load_value::<StringAsset>(&action.string)
-                .await?
+                .value_dependency::<StringAsset>(&action.string)?
                 .0
                 .to_uppercase(),
         );
@@ -132,8 +136,8 @@ impl MeshletFromMesh {
 impl BassetAction for MeshletFromMesh {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.mesh)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.mesh)
     }
 }
 
@@ -152,7 +156,7 @@ impl BassetActionFunction for MeshletFromMeshFunction {
         // XXX TODO: Should we check if `MeshletPlugin` is registered so we can
         // return a sensible error?
 
-        let mut mesh = context.load_value::<Mesh>(&action.mesh).await?;
+        let mut mesh = context.value_dependency::<Mesh>(&action.mesh)?;
 
         // Meshlets require certain attributes. Removed unwanted attributes and
         // generate missing attributes.
@@ -208,8 +212,8 @@ impl BassetAction for CompressImage {
         }])
     }
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.image)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.image)
     }
 }
 
@@ -234,11 +238,7 @@ impl BassetActionFunction for CompressImageFunction {
         action: &Self::Action,
     ) -> Result<BassetActionOutput, Self::Error> {
         // XXX TODO: See what can be refactored out of here.
-        let uncompressed_asset = context
-            .erased_load_value(&action.image)
-            .await?
-            .take::<Image>()
-            .expect("XXX TODO");
+        let uncompressed_asset = context.value_dependency::<Image>(&action.image)?;
 
         let uncompressed_size = uncompressed_asset.size();
 
@@ -329,8 +329,8 @@ pub struct ResizeImage {
 impl BassetAction for ResizeImage {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.image)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.image)
     }
 }
 
@@ -381,11 +381,7 @@ impl BassetActionFunction for ResizeImageFunction {
         mut context: ApplyContext<'_>,
         action: &Self::Action,
     ) -> Result<BassetActionOutput, Self::Error> {
-        let original_image = context
-            .erased_load_value(&action.image)
-            .await?
-            .take::<Image>()
-            .ok_or_else(|| BevyError::from("XXX TODO"))?;
+        let original_image = context.value_dependency::<Image>(&action.image)?;
 
         let target_size = original_image
             .size()
@@ -418,8 +414,8 @@ impl Default for MeshFromHeightmap {
 impl BassetAction for MeshFromHeightmap {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.heightmap)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.heightmap)
     }
 }
 
@@ -483,10 +479,7 @@ impl BassetActionFunction for MeshFromHeightmapFunction {
         action: &Self::Action,
     ) -> Result<BassetActionOutput, Self::Error> {
         let heightmap = context
-            .erased_load_value(&action.heightmap)
-            .await?
-            .take::<Image>()
-            .ok_or_else(|| BevyError::from("XXX TODO"))?
+            .value_dependency::<Image>(&action.heightmap)?
             .try_into_dynamic()?
             .to_luma16();
 
@@ -561,8 +554,8 @@ pub struct ColorizeHeightmap {
 impl BassetAction for ColorizeHeightmap {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.heightmap)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.heightmap)
     }
 }
 
@@ -588,10 +581,7 @@ impl BassetActionFunction for ColorizeHeightmapFunction {
         action: &Self::Action,
     ) -> Result<BassetActionOutput, Self::Error> {
         let heightmap = context
-            .erased_load_value(&action.heightmap)
-            .await?
-            .take::<Image>()
-            .ok_or_else(|| BevyError::from("XXX TODO"))?
+            .value_dependency::<Image>(&action.heightmap)?
             .try_into_dynamic()?
             .to_luma16();
 
@@ -647,8 +637,8 @@ pub struct OptimizeStandardMaterial {
 impl BassetAction for OptimizeStandardMaterial {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.material)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.material)
     }
 }
 
@@ -691,11 +681,7 @@ impl BassetActionFunction for OptimizeStandardMaterialFunction {
         mut context: ApplyContext<'_>,
         action: &Self::Action,
     ) -> Result<BassetActionOutput, Self::Error> {
-        let mut material = context
-            .erased_load_value(&action.material)
-            .await?
-            .take::<StandardMaterial>()
-            .expect("XXX TODO");
+        let mut material = context.value_dependency::<StandardMaterial>(&action.material)?;
 
         // XXX TODO: This misses some textures because I didn't want to
         // faff around with feature flags. In future this should be done
@@ -730,8 +716,8 @@ pub struct OptimizeScene {
 impl BassetAction for OptimizeScene {
     basset_action_version!(crate);
 
-    fn dependencies(&self) -> ActionDependencies {
-        ActionDependencies::from(&self.scene)
+    fn dependencies(&self) -> LatentActionDependencies {
+        LatentActionDependencies::from(&self.scene)
     }
 }
 
@@ -757,12 +743,7 @@ impl BassetActionFunction for OptimizeSceneFunction {
     ) -> Result<BassetActionOutput, Self::Error> {
         // XXX TODO: Consider supporting `DynamicWorld` as well? That would
         // mean we can load `.scn`/`.scn.ron`.
-        let mut scene = context
-            .erased_load_value(&action.scene)
-            .await?
-            .take::<WorldAsset>()
-            .expect("XXX TODO")
-            .world;
+        let mut scene = context.value_dependency::<WorldAsset>(&action.scene)?.world;
 
         // XXX TODO: There's some lifetime issues below due to using queries.
         // Given that we have to convert `World` to `DynamicWorld` at the end

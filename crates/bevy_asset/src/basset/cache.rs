@@ -667,7 +667,9 @@ mod hex {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::basset::{ActionDependencies, BassetAction, FullEnvironment, ReflectBassetAction};
+    use crate::basset::{
+        BassetAction, FullEnvironment, LatentActionDependencies, ReflectBassetAction,
+    };
 
     #[test]
     fn action_cache_key() {
@@ -680,8 +682,8 @@ mod test {
                 ""
             }
 
-            fn dependencies(&self) -> ActionDependencies {
-                ActionDependencies::Known(Vec::new())
+            fn dependencies(&self) -> LatentActionDependencies {
+                LatentActionDependencies::none()
             }
         }
 

@@ -1,14 +1,12 @@
 use crate::{
     basset::{
         cache::{ActionCacheKey, BassetHash, ContentCache, ContentHash},
-        ActionDependencies, ApplyContext, DependencyLoading, ErasedBassetAction,
-        ErasedBassetActionFunction, FullEnvironment, MissingActionFunctionError, RootAssetPath,
-        RootAssetRef,
+        DependenciesResolveContext, FullEnvironment, RootAssetPath, RootAssetRef,
     },
     io::AssetSources,
-    AssetLoadError, AssetServer, LoaderDependency,
+    LoaderDependency,
 };
-use alloc::{boxed::Box, format, string::ToString, sync::Arc, vec, vec::Vec};
+use alloc::{string::ToString, sync::Arc, vec, vec::Vec};
 use bevy_platform::collections::HashMap;
 use core::{
     fmt::{Debug, Display, Write},
@@ -348,88 +346,11 @@ impl DependencyGraph {
         self.graph.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // XXX TODO: Avoid duplication. This was cut and pasted from `DevelopmentActionSource`.
-    fn action_function<'a>(
-        action: &ErasedBassetAction,
-        action_type_path_to_action_function: &'a HashMap<
-            &'static str,
-            Box<dyn ErasedBassetActionFunction>,
-        >,
-    ) -> Result<&'a dyn ErasedBassetActionFunction, MissingActionFunctionError> {
-        let type_path = action.type_path();
-
-        action_type_path_to_action_function
-            .get(type_path)
-            .map(AsRef::as_ref)
-            .ok_or(MissingActionFunctionError::NotFound(type_path))
-    }
-
-    fn equivalent(l: &[LoaderDependency], r: &[LoaderDependency]) -> bool {
-        l.iter().all(|li| r.contains(li)) && r.iter().all(|ri| l.contains(ri))
-    }
-
-    async fn action_value_dependees(
-        action: &RootAssetRef,
-        env: &FullEnvironment,
-        asset_server: &AssetServer,
-        action_type_path_to_action_function: &HashMap<
-            &'static str,
-            Box<dyn ErasedBassetActionFunction>,
-        >,
-    ) -> Vec<LoaderDependency> {
-        // XXX TODO: Expose this as a global setting.
-        let verify = false;
-
-        if !verify && let ActionDependencies::Known(known) = action.action().dependencies() {
-            return known;
-        }
-
-        let filtered_env = env
-            .filter(action.action())
-            .map_err(|err| AssetLoadError::TodoError(Arc::new(format!("{err:?}").into())))
-            .expect("XXX TODO");
-
-        let apply_context = ApplyContext::new(
-            action.clone(),
-            asset_server,
-            DependencyLoading::No,
-            filtered_env,
-            None,
-        );
-
-        let action_function =
-            Self::action_function(action.action(), action_type_path_to_action_function)
-                .expect("XXX TODO");
-
-        let output = action_function
-            .apply(apply_context, action)
-            .await
-            .expect("XXX TODO");
-
-        let value_dependees = output.value_dependees();
-
-        if verify
-            && let ActionDependencies::Known(known) = action.action().dependencies()
-            && !Self::equivalent(&known, &value_dependees)
-        {
-            // XXX TODO: Proper error handling.
-            panic!("Found dependencies differed from declared dependencies.\nAction: {action:?}\nFound: {:?}\nDeclared: {known:?}", value_dependees);
-        }
-
-        value_dependees
-    }
-
     pub(crate) async fn action_key(
         &self,
         root_action: &RootAssetRef,
         env: &FullEnvironment,
-        asset_server: &AssetServer,
-        // XXX TODO: Try and avoid passing this in, or wrap in it something
-        // friendlier.
-        action_type_path_to_action_function: &HashMap<
-            &'static str,
-            Box<dyn ErasedBassetActionFunction>,
-        >,
+        dependencies_resolve_context: &DependenciesResolveContext<'_>,
     ) -> Option<(ActionCacheKey, Vec<LoaderDependency>)> {
         // Early out if possible.
         if let Some(existing) = self.graph().get_action(root_action) {
@@ -462,21 +383,20 @@ impl DependencyGraph {
 
             match action {
                 LoaderDependency::Action(action) => {
-                    let value_dependees = Self::action_value_dependees(
-                        &action,
-                        env,
-                        asset_server,
-                        action_type_path_to_action_function,
-                    )
-                    .await;
+                    let value_dependees = action
+                        .action()
+                        .dependencies()
+                        .resolve(dependencies_resolve_context)
+                        .await
+                        .expect("XXX TODO");
 
-                    stack.extend(value_dependees.clone());
+                    stack.extend(value_dependees.0.clone());
 
                     // XXX TODO: Review. This invariant is held by a check earlier
                     // in the loop, but maybe it would be better to do it here?
                     assert!(!pending_actions.contains_key(&action));
 
-                    pending_actions.insert(action, value_dependees);
+                    pending_actions.insert(action, value_dependees.0);
                 }
                 LoaderDependency::File(file) => {
                     // XXX TODO: Review. This invariant is held by a check earlier
