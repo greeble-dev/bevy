@@ -2356,9 +2356,8 @@ pub mod action {
         dependency_loading: DependencyLoading,
     ) -> Result<ErasedLoadedAsset, <LoadPathFunction as BassetActionFunction>::Error> {
         let full_path = AssetPath::from(action.path.clone());
-        let (meta, loader, mut reader) = asset_server
-            .get_meta_loader_and_reader(&full_path, None)
-            .await?;
+        let (meta, loader, mut reader) =
+            asset_server.get_meta_loader_and_reader(&full_path).await?;
         let settings_box;
         let settings = if let Some(override_settings) = &action.loader_settings {
             settings_box = loader

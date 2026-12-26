@@ -28,6 +28,7 @@ use alloc::{
 };
 use atomicow::CowArc;
 use bevy_diagnostic::{DiagnosticPath, Diagnostics};
+use bevy_ecs::error::ErrorChain;
 use bevy_ecs::prelude::*;
 use bevy_platform::{
     collections::HashSet,
@@ -42,6 +43,7 @@ use core::{
     task::Poll,
 };
 use crossbeam_channel::{Receiver, Sender};
+use derive_more::derive::From;
 use futures_lite::{FutureExt, StreamExt};
 use info::*;
 use loaders::*;
@@ -339,25 +341,6 @@ impl AssetServer {
         loader.get().await.map_err(|_| error())
     }
 
-    /// Retrieves the default [`AssetLoader`] for the given [`Asset`] [`TypeId`], if one can be found.
-    pub async fn get_asset_loader_with_asset_type_id(
-        &self,
-        type_id: TypeId,
-    ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForTypeIdError> {
-        let error = || MissingAssetLoaderForTypeIdError { type_id };
-
-        let loader = self.read_loaders().get_by_type(type_id).ok_or_else(error)?;
-        loader.get().await.map_err(|_| error())
-    }
-
-    /// Retrieves the default [`AssetLoader`] for the given [`Asset`] type, if one can be found.
-    pub async fn get_asset_loader_with_asset_type<A: Asset>(
-        &self,
-    ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForTypeIdError> {
-        self.get_asset_loader_with_asset_type_id(TypeId::of::<A>())
-            .await
-    }
-
     /// Begins loading an [`Asset`] of type `A` stored at `path`. This will not block on the asset load. Instead,
     /// it returns a "strong" [`Handle`]. When the [`Asset`] is loaded (and enters [`LoadState::Loaded`]), it will be added to the
     /// associated [`Assets`] resource.
@@ -476,7 +459,7 @@ impl AssetServer {
                 .load_internal(Some(owned_handle), path, false, None)
                 .await
             {
-                error!("{}", err);
+                error!("{err}");
             }
             drop(guard);
         });
@@ -815,7 +798,7 @@ impl AssetServer {
     pub fn add<A: Asset>(&self, asset: A) -> Handle<A> {
         let loaded_asset = LoadedAsset::new_with_dependencies(&self.data.registry, asset);
         let erased_loaded_asset: ErasedLoadedAsset = loaded_asset.into();
-        self.load_asset_untyped(None, erased_loaded_asset)
+        self.add_asset_erased_with_path(None, erased_loaded_asset)
             .typed_debug_checked()
     }
 
@@ -830,7 +813,7 @@ impl AssetServer {
     // }
 
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub(crate) fn load_asset_untyped(
+    pub(crate) fn add_asset_erased_with_path(
         &self,
         path: Option<AssetRef<'static>>,
         asset: impl Into<ErasedLoadedAsset>,
@@ -1334,6 +1317,30 @@ impl AssetServer {
         self.write_loaders().reserve::<L>(extensions);
     }
 
+    /// Adds an asset in the handle used for `asset_path`.
+    ///
+    /// This function gets the handle for the `asset_path` and inserts `asset` as the value for that
+    /// handle. This is similar to [`Self::add`], except [`Self::add`] allocates a totally new
+    /// handle not affiliated with any path. This function returns the handle for the `asset_path`,
+    /// meaning that you can get the path from [`Handle::path`] (e.g., for serializing the handle).
+    ///
+    /// The `asset` value will overwrite whatever value is currently stored for that handle.
+    ///
+    /// Warning: This function is primarily provided as an escape hatch for editors that **intend**
+    /// to save this asset to disk (so before it is saved, the asset should behave as if it were
+    /// loaded from disk). The interactions may be weird if used haphazardly.
+    pub fn add_with_path<'a, A: Asset>(
+        &self,
+        asset_path: impl Into<AssetRef<'a>>, // XXX TODO: Check if this should be `AssetRef` or the original `AssetPath`.
+        asset: A,
+    ) -> Handle<A> {
+        self.add_asset_erased_with_path(
+            Some(asset_path.into().into_owned()),
+            LoadedAsset::new_with_dependencies(&self.data.registry, asset),
+        )
+        .typed()
+    }
+
     /// Retrieve a handle for the given path. This will create a handle (and [`AssetInfo`]) if it does not exist
     pub(crate) fn get_or_create_path_handle<'a, A: Asset>(
         &self,
@@ -1379,7 +1386,6 @@ impl AssetServer {
     pub async fn get_meta_loader_and_reader<'a>(
         &'a self,
         asset_path: &'a AssetPath<'_>,
-        asset_type_id: Option<TypeId>,
     ) -> Result<
         (
             Box<dyn AssetMetaDyn>,
@@ -1447,12 +1453,9 @@ impl AssetServer {
                 }
                 Err(AssetReaderError::NotFound(_)) => {
                     // TODO: Handle error transformation
-                    let loader = { self.read_loaders().find(asset_type_id, asset_path) };
+                    let loader = { self.read_loaders().find(asset_path) };
 
-                    let error = || AssetLoadError::MissingAssetLoader {
-                        asset_type_id,
-                        asset_path: asset_path.to_string(),
-                    };
+                    let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
 
                     let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
 
@@ -1462,12 +1465,9 @@ impl AssetServer {
                 Err(err) => return Err(err.into()),
             }
         } else {
-            let loader = { self.read_loaders().find(asset_type_id, asset_path) };
+            let loader = { self.read_loaders().find(asset_path) };
 
-            let error = || AssetLoadError::MissingAssetLoader {
-                asset_type_id,
-                asset_path: asset_path.to_string(),
-            };
+            let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
 
             let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
 
@@ -1786,7 +1786,7 @@ impl<'a> LoadBuilder<'a> {
     ///
     /// The guard item is dropped when either the asset is loaded or loading has failed. This allows
     /// the [`Drop`] implementation of the guard item to notify the caller in some way. See the
-    /// `multi_asset_sync` example for usage.
+    /// [`multi_asset_sync` example](https://github.com/bevyengine/bevy/blob/latest/examples/asset/multi_asset_sync.rs) for usage.
     ///
     /// Only the last guard is kept. The previous guards are dropped before the load begins.
     #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
@@ -2288,11 +2288,8 @@ pub enum AssetLoadError {
     UnapprovedPath(AssetPath<'static>),
     #[error(transparent)]
     RequestedHandleTypeMismatch(#[from] Box<RequestedHandleTypeMismatchError>),
-    #[error("Could not find an asset loader matching: Asset Type: {asset_type_id:?}; Path: {asset_path:?};")]
-    MissingAssetLoader {
-        asset_type_id: Option<TypeId>,
-        asset_path: String,
-    },
+    #[error("Could not find an asset loader matching path: \"{0}\"")]
+    MissingAssetLoader(String),
     #[error(transparent)]
     MissingAssetLoaderForExtension(#[from] MissingAssetLoaderForExtensionError),
     #[error(transparent)]
@@ -2397,7 +2394,7 @@ impl AssetLoaderError {
 
 /// An error that occurs while resolving an asset added by `add_async`.
 #[derive(Error, Debug, Clone)]
-#[error("An error occurred while resolving an asset added by `add_async`: {error}")]
+#[error("An error occurred while resolving an asset added by `add_async`: {}", ErrorChain(&**.error))]
 pub struct AddAsyncError {
     error: Arc<dyn core::error::Error + Send + Sync + 'static>,
 }
@@ -2463,7 +2460,7 @@ pub enum WaitForAssetError {
     DependencyFailed(Arc<AssetLoadError>),
 }
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, From)]
 pub enum WriteDefaultMetaError {
     #[error(transparent)]
     MissingAssetLoader(#[from] MissingAssetLoaderForExtensionError),
@@ -2472,10 +2469,11 @@ pub enum WriteDefaultMetaError {
     #[error(transparent)]
     MissingAssetWriter(#[from] MissingAssetWriterError),
     #[error("failed to write default asset meta file: {0}")]
-    FailedToWriteMeta(#[from] AssetWriterError),
+    #[from(AssetWriterError)]
+    FailedToWriteMeta(AssetWriterError),
     #[error("asset meta file already exists, so avoiding overwrite")]
     MetaAlreadyExists,
-    #[error("encountered an I/O error while reading the existing meta file: {0}")]
+    #[error("encountered an I/O error while reading the existing meta file: {}", ErrorChain(.0))]
     IoErrorFromExistingMetaCheck(Arc<std::io::Error>),
     #[error("encountered HTTP status {0} when reading the existing meta file")]
     HttpErrorFromExistingMetaCheck(u16),

@@ -111,7 +111,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
     /// file).
     ///
     /// This is a "deferred" load, meaning the caller will not have access to the loaded data; to
-    /// access the loaded data, use [`Self::load_untyped_value`].
+    /// access the loaded data, use [`Self::load_erased_value`].
     pub fn load_untyped<'a>(self, path: impl Into<AssetRef<'a>>) -> Handle<LoadedUntypedAsset> {
         let path = path.into().to_owned();
         if let Err(err) = path.action().validate() {
@@ -154,28 +154,14 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
             .await
     }
 
-    /// Loads the provided path as the given type, returning the loaded data.
+    /// Loads the provided path, returning the loaded data.
     ///
     /// This load is async and therefore needs to be awaited before returning the loaded data.
     pub async fn load_erased_value<'a>(
         self,
-        type_id: TypeId,
         path: impl Into<AssetRef<'a>>,
     ) -> Result<ErasedLoadedAsset, LoadDirectError> {
-        self.load_value_internal(Some(type_id), &path.into().into_owned())
-            .await
-            .map(|(_, asset)| asset)
-    }
-
-    /// Loads the provided path with an unknown type (which is guessed based on the path or meta
-    /// file), returning the loaded data.
-    ///
-    /// This load is async and therefore needs to be awaited before returning the loaded data.
-    pub async fn load_untyped_value<'a>(
-        self,
-        path: impl Into<AssetRef<'a>>,
-    ) -> Result<ErasedLoadedAsset, LoadDirectError> {
-        self.load_value_internal(None, &path.into().into_owned())
+        self.load_value_internal(&path.into().into_owned())
             .await
             .map(|(_, asset)| asset)
     }
@@ -194,34 +180,17 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
             .await
     }
 
-    /// Loads the given type from the given `reader`, returning the loaded data.
+    /// Loads from the given `reader`, returning the loaded data.
     ///
     /// This load is async and therefore needs to be awaited before returning the loaded data. The
     /// provided path determines the path used for handles of subassets, as well as any relative
     /// paths of assets used by the nested loader.
     pub async fn load_erased_value_from_reader<'a>(
         self,
-        type_id: TypeId,
         path: impl Into<AssetPath<'a>>,
         reader: &'builder mut dyn Reader,
     ) -> Result<ErasedLoadedAsset, LoadDirectError> {
-        self.load_value_from_reader_internal(Some(type_id), &path.into().into_owned(), reader)
-            .await
-            .map(|(_, asset)| asset)
-    }
-
-    /// Loads an asset from the given `reader` with an unknown type (which is guessed based on the
-    /// path or meta file), returning the loaded data.
-    ///
-    /// This load is async and therefore needs to be awaited before returning the loaded data. The
-    /// provided path determines the path used for handles of subassets, as well as any relative
-    /// paths of assets used by the nested loader.
-    pub async fn load_untyped_value_from_reader<'a>(
-        self,
-        path: impl Into<AssetPath<'a>>,
-        reader: &'builder mut dyn Reader,
-    ) -> Result<ErasedLoadedAsset, LoadDirectError> {
-        self.load_value_from_reader_internal(None, &path.into().into_owned(), reader)
+        self.load_value_from_reader_internal(&path.into().into_owned(), reader)
             .await
             .map(|(_, asset)| asset)
     }
@@ -277,10 +246,6 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
     /// `path`.
     async fn load_value_internal(
         self,
-        // XXX TODO: Check if we need to support this. Probably should be handled
-        // by `LoadPath` having an optional type name so this can all be resolved
-        // earlier.
-        _type_id: Option<TypeId>,
         path: &AssetRef<'static>,
     ) -> Result<(Option<Arc<dyn ErasedAssetLoader>>, ErasedLoadedAsset), LoadDirectError> {
         // XXX TODO: How to restore this? We now have `BassetAction::validate()`, but
@@ -315,7 +280,6 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
 
     async fn load_value_from_reader_internal(
         self,
-        type_id: Option<TypeId>,
         path: &AssetPath<'static>,
         reader: &'builder mut dyn Reader,
     ) -> Result<(Arc<dyn ErasedAssetLoader>, ErasedLoadedAsset), LoadDirectError> {
@@ -333,25 +297,15 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
             .write_infos()
             .stats
             .started_load_tasks += 1;
-        let loader = if let Some(type_id) = type_id {
-            self.load_context
-                .asset_server
-                .get_asset_loader_with_asset_type_id(type_id)
-                .await
-                .map_err(|error| LoadDirectError::LoadError {
-                    dependency: RootAssetRef::from(path.clone()).into(),
-                    error: Box::new(error.into()),
-                })?
-        } else {
-            self.load_context
-                .asset_server
-                .get_asset_loader_with_path(path.clone())
-                .await
-                .map_err(|error| LoadDirectError::LoadError {
-                    dependency: RootAssetRef::from(path.clone()).into(),
-                    error: Box::new(error.into()),
-                })?
-        };
+        let loader = self
+            .load_context
+            .asset_server
+            .get_asset_loader_with_path(path.clone())
+            .await
+            .map_err(|error| LoadDirectError::LoadError {
+                dependency: AssetPath::from(path.clone()).into(),
+                error: Box::new(error.into()),
+            })?;
         let meta = loader.default_meta();
 
         let asset = self
@@ -373,7 +327,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
         self,
         path: AssetRef<'static>,
     ) -> Result<LoadedAsset<A>, LoadDirectError> {
-        self.load_value_internal(Some(TypeId::of::<A>()), &path)
+        self.load_value_internal(&path)
             .await
             .and_then(move |(loader, untyped_asset)| {
                 untyped_asset
@@ -405,7 +359,7 @@ impl<'ctx, 'builder> NestedLoadBuilder<'ctx, 'builder> {
         path: AssetPath<'static>,
         reader: &'builder mut dyn Reader,
     ) -> Result<LoadedAsset<A>, LoadDirectError> {
-        self.load_value_from_reader_internal(Some(TypeId::of::<A>()), &path, reader)
+        self.load_value_from_reader_internal(&path, reader)
             .await
             .and_then(move |(loader, untyped_asset)| {
                 untyped_asset

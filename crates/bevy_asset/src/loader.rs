@@ -18,7 +18,10 @@ use alloc::{
     vec::Vec,
 };
 use atomicow::CowArc;
-use bevy_ecs::{error::BevyError, world::World};
+use bevy_ecs::{
+    error::{BevyError, ErrorChain},
+    world::World,
+};
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
 use bevy_reflect::{PartialReflect, Reflect, TypePath, TypeRegistry, TypeRegistryArc};
 use bevy_tasks::{BoxedFuture, ConditionalSendFuture};
@@ -26,6 +29,7 @@ use core::{
     any::{type_name, Any, TypeId},
     convert::Infallible,
 };
+use derive_more::derive::From;
 use ron::error::SpannedError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -55,9 +59,7 @@ pub trait AssetLoader: TypePath + Send + Sync + 'static {
 
     /// Returns a list of extensions supported by this [`AssetLoader`], without the preceding dot.
     /// Note that users of this [`AssetLoader`] may choose to load files with a non-matching extension.
-    fn extensions(&self) -> &[&str] {
-        &[]
-    }
+    fn extensions(&self) -> &[&str];
 }
 
 /// Provides type-erased access to an [`AssetLoader`].
@@ -308,6 +310,7 @@ pub struct LoadedAsset<A: Asset> {
 
 impl<A: Asset> LoadedAsset<A> {
     /// Create a new loaded asset. This will use [`VisitAssetDependencies`](crate::VisitAssetDependencies) to populate `dependencies`.
+    // XXX TODO: This needed `TypeRegistry` to support `visit_dependencies`. Review for justification.
     pub fn new_with_dependencies(registry: &TypeRegistryArc, value: A) -> Self {
         let mut dependencies = <HashSet<_>>::default();
         value.visit_dependencies(registry, &mut |dependency| {
@@ -504,7 +507,7 @@ impl ErasedLoadedAsset {
     /// Cast this loaded asset as the given type. If the type does not match,
     /// the original type-erased asset is returned.
     #[cfg_attr(
-        not(target_arch = "wasm32"),
+        not(target_family = "wasm"),
         expect(
             clippy::result_large_err,
             reason = "Returning the passed in ErasedLoadedAsset"
@@ -612,7 +615,7 @@ pub enum LoadDirectError {
     #[error("Requested to load an asset path ({0:?}) with a subasset, but this is unsupported. See issue #18291")]
     RequestedSubasset(AssetRef<'static>),
     /// A general [`AssetLoadError`] for an asset dependency.
-    #[error("Failed to load dependency {dependency:?} {error}")]
+    #[error("Failed to load dependency {dependency:?}: {error}")]
     LoadError {
         /// Which dependency failed.
         dependency: AssetRef<'static>,
@@ -622,13 +625,14 @@ pub enum LoadDirectError {
 }
 
 /// An error that occurs while deserializing [`AssetMeta`].
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq, From)]
 pub enum DeserializeMetaError {
     /// Failed to deserialize the asset metadata.
-    #[error("Failed to deserialize asset meta: {0:?}")]
-    DeserializeSettings(#[from] SpannedError),
+    #[error("Failed to deserialize asset meta: {0}")]
+    #[from(SpannedError)]
+    DeserializeSettings(SpannedError),
     /// Failed to deserialize the minimal asset metadata.
-    #[error("Failed to deserialize minimal asset meta: {0:?}")]
+    #[error("Failed to deserialize minimal asset meta: {0}")]
     DeserializeMinimal(SpannedError),
 }
 
@@ -923,9 +927,9 @@ impl<'a> LoadContext<'a> {
         reader
             .read_to_end(&mut bytes)
             .await
-            .map_err(|source| ReadAssetBytesError::Io {
+            .map_err(|error| ReadAssetBytesError::Io {
                 path: path.path().to_path_buf(),
-                source,
+                error,
             })?;
         Ok(bytes)
     }
@@ -1117,9 +1121,9 @@ pub enum ReadAssetBytesError {
     #[error(transparent)]
     ReadAssetError(#[from] ReadAssetError),
     /// Encountered an I/O error while loading an asset.
-    #[error("Encountered an io error while loading asset at `{}`: {source}", path.display())]
+    #[error("Encountered an io error while loading asset at `{}`: {}", path.display(), ErrorChain(.error))]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        error: std::io::Error,
     },
 }

@@ -2,12 +2,12 @@ use bevy_macro_utils::terminated_parser;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    parse::ParseStream, spanned::Spanned, Data, DeriveInput, Field, Fields, Ident, Member, Path,
-    Result, Token, Type, Variant,
+    ext::IdentExt, parse::ParseStream, spanned::Spanned, Data, DeriveInput, Field, Fields, Ident,
+    Member, Path, Result, Token, Type, Variant,
 };
 
 use crate::reflect::{
-    attributes::CustomAttributes, field_attributes::FieldAttributes, REFLECT_ATTRIBUTE_NAME,
+    attributes::Metadata, field_attributes::FieldAttributes, REFLECT_ATTRIBUTE_NAME,
 };
 
 /// The fields or variants of a reflected type, parsed once from its definition.
@@ -58,24 +58,26 @@ impl<'a> ReflectData<'a> {
 pub(crate) struct ReflectVariant<'a> {
     pub(crate) variant: &'a Variant,
     pub(crate) fields: ReflectFields<'a>,
-    pub(crate) custom_attributes: CustomAttributes,
+    pub(crate) metadata: Metadata,
 }
 
 impl<'a> ReflectVariant<'a> {
     fn parse(variant: &'a Variant) -> Result<Self> {
-        let mut custom_attributes = CustomAttributes::default();
+        let mut metadata = Metadata::default();
         for attr in &variant.attrs {
+            if metadata.parse_meta_attribute(attr)? {
+                continue;
+            }
             if !attr.path().is_ident(REFLECT_ATTRIBUTE_NAME) {
                 continue;
             }
             attr.parse_args_with(|input: ParseStream| {
                 terminated_parser(Token![,], |input| {
                     if !input.peek(Token![@]) {
-                        return Err(input.error(
-                            "unsupported variant attribute, expected a custom attribute (`@expr`)",
-                        ));
+                        return Err(input
+                            .error("unsupported variant attribute, expected metadata (`@expr`)"));
                     }
-                    custom_attributes.parse_custom_attribute(input)
+                    metadata.parse_metadata_expr(input)
                 })(input)
                 .map(drop)
             })?;
@@ -83,7 +85,7 @@ impl<'a> ReflectVariant<'a> {
         Ok(Self {
             variant,
             fields: ReflectFields::parse(&variant.fields)?,
-            custom_attributes,
+            metadata,
         })
     }
 }
@@ -141,10 +143,11 @@ pub(crate) struct ReflectField<'a> {
 }
 
 impl ReflectField<'_> {
-    /// Returns the name of the field in reflected type information (ex: `value` or `0`).
+    /// Returns the name of the field in reflected type information (ex: `value` or `0`). Raw
+    /// identifiers are unprefixed (ex: `r#type` is named `type`), like in serde.
     pub(crate) fn name(&self) -> String {
         match &self.member {
-            Member::Named(ident) => ident.to_string(),
+            Member::Named(ident) => ident.unraw().to_string(),
             Member::Unnamed(index) => index.index.to_string(),
         }
     }

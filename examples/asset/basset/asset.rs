@@ -252,6 +252,10 @@ impl AssetLoader for MeshAssetLoader {
             .expect("XXX TODO")
             .into_mesh())
     }
+
+    fn extensions(&self) -> &[&str] {
+        &[]
+    }
 }
 
 #[derive(TypePath)]

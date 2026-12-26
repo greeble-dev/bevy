@@ -73,7 +73,7 @@ impl AssetSaver for CompressedImageSaverCtt {
             ));
         }
 
-        let is_srgb = image.texture_descriptor.format.is_srgb();
+        let is_srgb = image.texture_descriptor.format.has_srgb_suffix();
         let color_space = if is_srgb {
             ColorSpace::Srgb
         } else {
